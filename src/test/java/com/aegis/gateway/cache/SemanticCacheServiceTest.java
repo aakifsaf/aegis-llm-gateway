@@ -73,5 +73,18 @@ class SemanticCacheServiceTest {
 
         when(vectorStore.similaritySearch(any(SearchRequest.class))).thenReturn(Collections.emptyList());
         assertThat(service.checkCache("tenant-1", "hello").blockOptional()).isEmpty();
+        assertThat(service.checkCache("tenant-1", "gpt-4o", "hello").blockOptional()).isEmpty();
+    }
+
+    @Test
+    void modelScopedSearchAppliesModelFilterExpression() {
+        org.mockito.ArgumentCaptor<SearchRequest> captor = org.mockito.ArgumentCaptor.forClass(SearchRequest.class);
+        when(vectorStore.similaritySearch(captor.capture())).thenReturn(Collections.emptyList());
+
+        service.checkCache("tenant-1", "gpt-4o", "hello").blockOptional();
+
+        SearchRequest captured = captor.getValue();
+        assertThat(captured.getFilterExpression()).isNotNull();
+        assertThat(captured.getFilterExpression().toString()).contains("model");
     }
 }

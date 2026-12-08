@@ -71,16 +71,26 @@ public class SemanticCacheService {
      * @return A Mono containing the cached response text, or empty if no valid match is found
      */
     public Mono<String> checkCache(String tenantId, String prompt) {
+        return checkCache(tenantId, null, prompt);
+    }
+
+    /**
+     * Checks if a semantically similar prompt has been asked recently by the same tenant and model.
+     */
+    public Mono<String> checkCache(String tenantId, String model, String prompt) {
         if (tenantId == null || tenantId.isBlank()) {
             return Mono.empty();
         }
         return Mono.fromCallable(() -> {
             FilterExpressionBuilder b = new FilterExpressionBuilder();
+            var filterExpr = (model != null && !model.isBlank())
+                    ? b.and(b.eq("tenant_id", tenantId), b.eq("model", model)).build()
+                    : b.eq("tenant_id", tenantId).build();
             return vectorStore.similaritySearch(
                     SearchRequest.query(prompt)
                             .withTopK(1)
                             .withSimilarityThreshold(0.85f)
-                            .withFilterExpression(b.eq("tenant_id", tenantId).build())
+                            .withFilterExpression(filterExpr)
             );
         })
         .subscribeOn(Schedulers.boundedElastic())
@@ -187,6 +197,21 @@ public class SemanticCacheService {
     }
 
     /**
+     * Extracts the "model" field from an OpenAI-compatible chat request JSON, or null if absent.
+     */
+    public String extractModel(String requestJson) {
+        if (requestJson == null || requestJson.isEmpty()) {
+            return null;
+        }
+        try {
+            String model = objectMapper.readTree(requestJson).path("model").asText("");
+            return model.isBlank() ? null : model;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
      * Returns true if the request explicitly enables SSE streaming ("stream": true).
      */
     public boolean isStreamingRequest(String requestJson) {
@@ -204,15 +229,28 @@ public class SemanticCacheService {
      * Saves a new prompt and its response into the vector database asynchronously, scoped to a tenant.
      */
     public void saveToCache(String tenantId, String prompt, String jsonResponse) {
+        saveToCache(tenantId, null, null, prompt, jsonResponse);
+    }
+
+    /**
+     * Saves a new prompt and its response into the vector database asynchronously, scoped to tenant and model.
+     */
+    public void saveToCache(String tenantId, String model, String provider, String prompt, String jsonResponse) {
         if (tenantId == null || tenantId.isBlank()) {
             return;
         }
         Mono.fromRunnable(() -> {
-            Document doc = new Document(prompt, Map.of(
-                    "cached_response", jsonResponse,
-                    "tenant_id", tenantId,
-                    "created_at", Instant.now().getEpochSecond()
-            ));
+            var metadata = new java.util.HashMap<String, Object>();
+            metadata.put("cached_response", jsonResponse);
+            metadata.put("tenant_id", tenantId);
+            metadata.put("created_at", Instant.now().getEpochSecond());
+            if (model != null && !model.isBlank()) {
+                metadata.put("model", model);
+            }
+            if (provider != null && !provider.isBlank()) {
+                metadata.put("provider", provider);
+            }
+            Document doc = new Document(prompt, metadata);
             vectorStore.add(List.of(doc));
         })
         .subscribeOn(Schedulers.boundedElastic())

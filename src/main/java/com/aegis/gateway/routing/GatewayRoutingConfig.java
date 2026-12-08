@@ -5,19 +5,19 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cloud.gateway.route.RouteLocator;
 import org.springframework.cloud.gateway.route.builder.RouteLocatorBuilder;
 import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.io.buffer.DataBuffer;
+import org.springframework.http.MediaType;
+import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Set;
 
-// @Configuration tells Spring that this class contains setup instructions for the application.
 @Configuration
 public class GatewayRoutingConfig {
 
@@ -25,80 +25,108 @@ public class GatewayRoutingConfig {
 
     private final SemanticCacheService cacheService;
     private final ObjectMapper objectMapper;
+    private final ProviderResolutionService providerResolutionService;
+    private final ProviderAdapterRegistry adapterRegistry;
 
-    @Value("${llm.provider.openai.key:dummy-key}")
-    private String upstreamApiKey;
-
-    public GatewayRoutingConfig(SemanticCacheService cacheService, ObjectMapper objectMapper) {
+    public GatewayRoutingConfig(SemanticCacheService cacheService,
+                                ObjectMapper objectMapper,
+                                ProviderResolutionService providerResolutionService,
+                                ProviderAdapterRegistry adapterRegistry) {
         this.cacheService = cacheService;
         this.objectMapper = objectMapper;
+        this.providerResolutionService = providerResolutionService;
+        this.adapterRegistry = adapterRegistry;
     }
 
-    // @Bean tells Spring to run this method on startup and save the resulting RouteLocator
     @Bean
     public RouteLocator customRouteLocator(RouteLocatorBuilder builder) {
         return builder.routes()
-                .route("gemini_chat_route", r -> r
-                        // 1. MATCH: Intercept requests coming to our Gateway at this path
+                .route("dynamic_llm_chat_route", r -> r
                         .path("/api/v1/chat/completions")
-                        // Cache the body in memory so it can be read by both upstream AND the FallbackController
                         .and().readBody(String.class, s -> true)
-
-                        // 2. MODIFY: Transform the request before sending it to the Cloud LLM (Groq)
                         .filters(f -> f
-                                // a. Rewrite /api/v1/chat/completions -> /openai/v1/chat/completions
-                                .rewritePath("/api/v1/(?<segment>.*)", "/openai/v1/${segment}")
+                                // 1. Resolve target LLM provider & model, and apply provider-specific headers
+                                .filter((exchange, chain) -> {
+                                    String requestBody = extractCachedBody(exchange);
+                                    String tenantId = exchange.getRequest().getHeaders().getFirst("X-Tenant-ID");
+                                    ResolvedProvider resolved;
+                                    try {
+                                        resolved = providerResolutionService.resolve(
+                                                tenantId, exchange.getRequest().getHeaders(), requestBody
+                                        );
+                                    } catch (ProviderResolutionException ex) {
+                                        exchange.getResponse().setStatusCode(ex.getStatus());
+                                        exchange.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
+                                        String errJson = "{\"error\":\"" + escapeJson(ex.getMessage()) + "\"}";
+                                        DataBuffer buf = exchange.getResponse().bufferFactory()
+                                                .wrap(errJson.getBytes(StandardCharsets.UTF_8));
+                                        return exchange.getResponse().writeWith(Mono.just(buf));
+                                    }
 
-                                // b. Strip the tenant's internal Bearer token — we must NOT forward it to Groq.
-                                .removeRequestHeader("Authorization")
+                                    exchange.getAttributes().put(ProviderResolutionService.ATTR_RESOLVED_PROVIDER, resolved);
+                                    ProviderAdapter adapter = adapterRegistry.getAdapter(resolved.providerType());
 
-                                // c. Inject our real Groq API key.
-                                .addRequestHeader("Authorization", "Bearer " + upstreamApiKey)
+                                    var mutatedRequest = exchange.getRequest().mutate()
+                                            .headers(headers -> {
+                                                headers.remove("Authorization");
+                                                headers.remove(ProviderResolutionService.HEADER_UPSTREAM_KEY);
+                                                headers.remove(ProviderResolutionService.HEADER_PROVIDER);
+                                                headers.remove(ProviderResolutionService.HEADER_BASE_URL);
+                                                headers.remove("Accept-Encoding");
+                                                headers.remove("Expect");
+                                                headers.remove("Host");
+                                                headers.set("Host", resolved.fullChatUri().getAuthority());
+                                                adapter.applyAuthHeaders(headers, resolved);
+                                            })
+                                            .build();
 
-                                // d. CRITICAL: Override the Host header to match Groq's domain.
-                                .removeRequestHeader("Host")
-                                .addRequestHeader("Host", "api.groq.com")
+                                    return chain.filter(exchange.mutate().request(mutatedRequest).build());
+                                })
 
-                                // Prevent upstream from compressing the response, because modifyResponseBody
-                                // cannot easily parse gzipped/brotli streams back into Strings.
-                                .removeRequestHeader("Accept-Encoding")
+                                // 2. Adapt request payload to the resolved provider's wire format
+                                .modifyRequestBody(String.class, String.class, (exchange, body) -> {
+                                    ResolvedProvider resolved = exchange.getAttribute(ProviderResolutionService.ATTR_RESOLVED_PROVIDER);
+                                    if (resolved == null || body == null) {
+                                        return Mono.justOrEmpty(body);
+                                    }
+                                    ProviderAdapter adapter = adapterRegistry.getAdapter(resolved.providerType());
+                                    return Mono.just(adapter.adaptRequest(body, resolved));
+                                })
 
-                                // e. Remove Expect: 100-continue header that some HTTP clients send.
-                                .removeRequestHeader("Expect")
-
-                                // f. Circuit Breaker — if upstream responds with a 5xx server error or times out,
-                                //    automatically reroute to our local Ollama fallback.
+                                // 3. Circuit Breaker — reroute to configurable fallback on 5xx / timeout
                                 .circuitBreaker(config -> config
                                         .setName("openaiCircuitBreaker")
                                         .setFallbackUri("forward:/edge-fallback")
                                         .setStatusCodes(Set.of("500", "502", "503", "504"))
                                 )
 
-                                // g. Cache the response! Intercept the response before it reaches the user.
+                                // 4. Adapt upstream response back to OpenAI format and save to semantic cache
                                 .modifyResponseBody(String.class, String.class, (exchange, responseBody) -> {
-                                    var statusCode = exchange.getResponse().getStatusCode();
-                                    if (responseBody != null && statusCode != null && statusCode.is2xxSuccessful()) {
-                                        Object cachedBody = exchange.getAttribute(ServerWebExchangeUtils.CACHED_REQUEST_BODY_ATTR);
-                                        String requestBody = null;
-                                        if (cachedBody instanceof String str) {
-                                            requestBody = str;
-                                        } else if (cachedBody instanceof DataBuffer buffer) {
-                                            requestBody = buffer.toString(StandardCharsets.UTF_8);
-                                        }
+                                    ResolvedProvider resolved = exchange.getAttribute(ProviderResolutionService.ATTR_RESOLVED_PROVIDER);
+                                    String normalizedResponse = responseBody;
+                                    if (resolved != null && responseBody != null) {
+                                        ProviderAdapter adapter = adapterRegistry.getAdapter(resolved.providerType());
+                                        normalizedResponse = adapter.adaptResponse(responseBody, resolved);
+                                    }
 
+                                    var statusCode = exchange.getResponse().getStatusCode();
+                                    if (normalizedResponse != null && statusCode != null && statusCode.is2xxSuccessful()) {
+                                        String requestBody = extractCachedBody(exchange);
                                         if (requestBody != null && !cacheService.isStreamingRequest(requestBody)) {
                                             try {
                                                 String prompt = cacheService.extractPromptContext(requestBody);
                                                 if (prompt != null) {
-                                                    JsonNode responseRoot = objectMapper.readTree(responseBody);
+                                                    JsonNode responseRoot = objectMapper.readTree(normalizedResponse);
                                                     JsonNode responseChoices = responseRoot.path("choices");
 
                                                     if (responseChoices.isArray() && !responseChoices.isEmpty()) {
                                                         String answerText = responseChoices.get(0).path("message").path("content").asText();
                                                         String tenantId = exchange.getRequest().getHeaders().getFirst("X-Tenant-ID");
                                                         if (tenantId != null && answerText != null && !answerText.isEmpty()) {
+                                                            String model = cacheService.extractModel(requestBody);
+                                                            String providerName = resolved != null ? resolved.providerName() : "default";
                                                             log.debug("Saving new AI text response to Semantic Cache asynchronously...");
-                                                            cacheService.saveToCache(tenantId, prompt, answerText);
+                                                            cacheService.saveToCache(tenantId, model, providerName, prompt, answerText);
                                                         }
                                                     }
                                                 }
@@ -107,13 +135,30 @@ public class GatewayRoutingConfig {
                                             }
                                         }
                                     }
-                                    return Mono.justOrEmpty(responseBody);
+                                    return Mono.justOrEmpty(normalizedResponse);
                                 })
                         )
-
-                        // 3. DESTINATION: Forward the rewritten request to Groq's API servers.
+                        // Placeholder URI; DynamicRouteUrlFilter overrides GATEWAY_REQUEST_URL_ATTR per request
                         .uri("https://api.groq.com")
                 )
                 .build();
+    }
+
+    private static String extractCachedBody(ServerWebExchange exchange) {
+        Object cachedBody = exchange.getAttribute(ServerWebExchangeUtils.CACHED_REQUEST_BODY_ATTR);
+        if (cachedBody instanceof String str) {
+            return str;
+        }
+        if (cachedBody instanceof DataBuffer buffer) {
+            return buffer.toString(StandardCharsets.UTF_8);
+        }
+        return null;
+    }
+
+    private static String escapeJson(String input) {
+        if (input == null) {
+            return "";
+        }
+        return input.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 }

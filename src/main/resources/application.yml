@@ -54,8 +54,11 @@ spring:
 
 llm:
   provider:
+    default:
+      base-url: ${LLM_DEFAULT_BASE_URL:https://api.groq.com/openai}
+      chat-path: ${LLM_DEFAULT_CHAT_PATH:/v1/chat/completions}
     openai:
-      # Upstream LLM API key (Groq) injected via environment variable
+      # Default upstream LLM API key (Groq) injected via environment variable
       key: ${GROQ_API_KEY:}
     cohere:
       # API Key for Cohere Rerank API injected via environment variable
@@ -65,6 +68,12 @@ llm:
       base-url: http://ollama:11434
       # The local model to use as fallback when upstream is down (must be already pulled in Ollama)
       model: llama3
+
+aegis:
+  routing:
+    allow-adhoc-base-url: ${AEGIS_ALLOW_ADHOC_BASE_URL:true}
+  security:
+    master-key: ${AEGIS_MASTER_KEY:aegis-dev-master-key-change-in-prod}
 
 management:
   server:

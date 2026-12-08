@@ -37,4 +37,35 @@ class FallbackControllerTest {
         assertThat(response).isNotNull();
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
     }
+
+    @Test
+    void returns503WhenFallbackIsDisabledForResolvedProvider() {
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/edge-fallback").body("{\"model\":\"gpt-4o\"}")
+        );
+        exchange.getAttributes().put(
+                org.springframework.cloud.gateway.support.ServerWebExchangeUtils.CIRCUITBREAKER_EXECUTION_EXCEPTION_ATTR,
+                new RuntimeException("upstream down")
+        );
+        exchange.getAttributes().put(
+                com.aegis.gateway.routing.ProviderResolutionService.ATTR_RESOLVED_PROVIDER,
+                new com.aegis.gateway.routing.ResolvedProvider(
+                        "openai",
+                        com.aegis.gateway.model.ProviderType.OPENAI_COMPATIBLE,
+                        "https://api.openai.com",
+                        "/v1/chat/completions",
+                        "key",
+                        "Authorization",
+                        "Bearer ",
+                        "gpt-4o",
+                        "disabled",
+                        null
+                )
+        );
+
+        var response = controller.handleFallback(exchange, "{\"model\":\"gpt-4o\"}").block();
+
+        assertThat(response).isNotNull();
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+    }
 }

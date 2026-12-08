@@ -60,11 +60,12 @@ public class SemanticCacheFilter implements GlobalFilter, Ordered {
         if (requestBody != null && !requestBody.isEmpty() && !cacheService.isStreamingRequest(requestBody)) {
             String tenantId = exchange.getRequest().getHeaders().getFirst("X-Tenant-ID");
             String prompt = cacheService.extractPromptContext(requestBody);
+            String model = cacheService.extractModel(requestBody);
 
             if (tenantId != null && prompt != null) {
-                log.debug("Checking semantic cache for tenant {}...", tenantId);
+                log.debug("Checking semantic cache for tenant {} (model={})...", tenantId, model);
 
-                return cacheService.checkCache(tenantId, prompt)
+                return cacheService.checkCache(tenantId, model, prompt)
                         .flatMap(cachedContent -> {
                             cacheHitCounter.increment();
                             log.info("Semantic Cache HIT! Returning synthesized JSON response.");
