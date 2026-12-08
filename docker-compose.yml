@@ -1,0 +1,66 @@
+version: '3.8'
+
+services:
+  # 1. The Core Application: Our Aegis API Gateway
+  aegis-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      # We override the localhost DB URL to use Docker's internal networking name
+      - SPRING_DATASOURCE_URL=jdbc:postgresql://postgres-db:5432/aegis_gateway
+      - SPRING_DATASOURCE_USERNAME=postgres
+      - SPRING_DATASOURCE_PASSWORD=${POSTGRES_PASSWORD:-password}
+      - SPRING_DATA_REDIS_HOST=redis-cache
+      - SPRING_DATA_REDIS_PORT=6379
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - COHERE_API_KEY=${COHERE_API_KEY:-}
+    depends_on:
+      postgres-db:
+        condition: service_healthy
+
+  # 2. The Database: PostgreSQL equipped with the pgvector math extension
+  postgres-db:
+    image: pgvector/pgvector:pg16
+    environment:
+      - POSTGRES_DB=aegis_gateway
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-password}
+    ports:
+      - "5433:5432"
+    # A healthcheck ensures the gateway doesn't try to connect before the DB is fully awake
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # 3. The Memory Cache: Redis (Reserved for the Tenant Rate Limiting feature)
+  redis-cache:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  # 4. The Telemetry Server: Prometheus
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      # We mount a local config file into the container so Prometheus knows WHO to monitor
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  # 5. The Edge Fallback: Ollama Local Inference Engine
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      # Mount a volume so downloaded models are saved permanently
+      - ollama_data:/root/.ollama
+
+# Define the named volumes here
+volumes:
+  ollama_data:

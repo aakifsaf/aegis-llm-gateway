@@ -1,0 +1,11 @@
+global:
+  # How often Prometheus should ask our Gateway for new data (every 5 seconds)
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: 'aegis-gateway'
+    # The specific URL we exposed using Spring Actuator
+    metrics_path: '/actuator/prometheus'
+    static_configs:
+      # The internal Docker network address of our Gateway management port
+      - targets: ['aegis-gateway:8081']

@@ -1,0 +1,105 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: aegis-gateway
+
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/aegis_gateway}
+    username: ${SPRING_DATASOURCE_USERNAME:postgres}
+    password: ${SPRING_DATASOURCE_PASSWORD:password}
+    driver-class-name: org.postgresql.Driver
+
+  data:
+    redis:
+      host: ${SPRING_DATA_REDIS_HOST:localhost}
+      port: ${SPRING_DATA_REDIS_PORT:6379}
+
+  jpa:
+    hibernate:
+      ddl-auto: ${JPA_DDL_AUTO:update}
+    show-sql: false
+
+  # Spring Cloud Gateway global settings
+  cloud:
+    gateway:
+      # By default, Spring Cloud Gateway forwards the original Host header (e.g. localhost:8080).
+      # Google's servers reject this. Setting this to false makes Gateway use the destination
+      # host (generativelanguage.googleapis.com) automatically — no need to manually removeRequestHeader("Host").
+      httpclient:
+        wiretap: false  # Disable low-level wire logging (was causing noise)
+
+  ai:
+    openai:
+      # Tell Spring AI to use Google Gemini's OpenAI-compatible endpoint
+      base-url: https://generativelanguage.googleapis.com/v1beta/openai
+      api-key: ${llm.provider.openai.key}
+      # Disable OpenAI embeddings — we use Ollama's nomic-embed-text instead
+      embedding:
+        enabled: false
+    ollama:
+      # Point to our local Ollama docker container
+      base-url: http://ollama:11434
+      # Use Ollama exclusively for embeddings
+      embedding:
+        enabled: true
+        options:
+          model: mxbai-embed-large
+    vectorstore:
+      pgvector:
+        index-type: HNSW
+        distance-type: COSINE_DISTANCE
+        dimensions: 1024  # mxbai-embed-large output dimensions
+
+llm:
+  provider:
+    openai:
+      # Upstream LLM API key (Groq) injected via environment variable
+      key: ${GROQ_API_KEY:}
+    cohere:
+      # API Key for Cohere Rerank API injected via environment variable
+      key: ${COHERE_API_KEY:}
+    edge:
+      # Base URL of the local Ollama docker container (FallbackController appends /v1/chat/completions)
+      base-url: http://ollama:11434
+      # The local model to use as fallback when upstream is down (must be already pulled in Ollama)
+      model: llama3
+
+management:
+  server:
+    port: 8081
+  endpoints:
+    web:
+      exposure:
+        include: prometheus, health
+  metrics:
+    export:
+      prometheus:
+        enabled: true
+
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 10s
+        permittedNumberOfCallsInHalfOpenState: 3
+    instances:
+      openaiCircuitBreaker:
+        baseConfig: default
+  timelimiter:
+    configs:
+      default:
+        timeoutDuration: 60s
+    instances:
+      openaiCircuitBreaker:
+        baseConfig: default
+
+logging:
+  level:
+    root: INFO
+    com.aegis: DEBUG
+    org.springframework.cloud.gateway: DEBUG
+    org.springframework.cloud.gateway.filter: DEBUG
